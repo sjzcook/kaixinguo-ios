@@ -10,14 +10,20 @@
 #   * KaixinguoKit 依赖 kadaliao/openhongguo（exact 0.4.1-kx.4，约 17 MB），首次解析要联网。
 #   * scheme 用 Kaixinguo（iOS 18+，iPhone / iPad）；tvOS 的 KaixinguoTV 不是 ipa，这里不打包。
 #
-# 需要一台装了 Xcode 27 的 macOS runner。默认沿用 reader 仓库的 `xcode-27` 标签；
-# 换机器时在仓库 Variables 里设 MACOS_RUNNER（填实际可用的镜像标签），Xcode 不在
-# /Applications/Xcode_27*.app 就再设 XCODE_APP，不用改这份文件。
+# runner：默认 `xcode-27`，这是 GitHub 托管的 macOS arm64 标准镜像（GA），自带 Xcode 27，
+# 不用自备机器。计费：公开仓库用标准托管 runner 免费、不计分钟；私有仓库按 macOS
+# $0.062/分钟 从每月额度里扣（GitHub Free 每月 $12 ≈ 193 分钟）。别用 `xcode-27-xlarge`
+# / `-large` 这类 larger runner —— 公开仓库也照收钱。换成自己的机器时在仓库 Variables
+# 里设 MACOS_RUNNER，Xcode 不在 /Applications/Xcode_27*.app 就再设 XCODE_APP。
 name: Build Unsigned IPA (Xcode 27)
 
 on:
   workflow_dispatch:
     inputs:
+      runner:
+        description: "runner 标签，留空用 xcode-27。排查 Queued 时可以填 macos-26 试一次"
+        required: false
+        default: ""
       build_number:
         description: "CFBundleVersion 覆盖，留空用 project.yml 里的 CURRENT_PROJECT_VERSION"
         required: false
@@ -51,7 +57,7 @@ env:
 
 jobs:
   build-unsigned-ipa:
-    runs-on: ${{ vars.MACOS_RUNNER || 'xcode-27' }}
+    runs-on: ${{ inputs.runner || vars.MACOS_RUNNER || 'xcode-27' }}
     timeout-minutes: 45
 
     steps:
