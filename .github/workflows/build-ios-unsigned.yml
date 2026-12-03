@@ -1,0 +1,287 @@
+# 开心果 / Kaixinguo — 用 Xcode 27 打一个**未签名**的 IPA，不做任何签名。
+#
+# 这条 workflow 只做一件事：归档 iOS App（CODE_SIGNING_ALLOWED=NO）→ 打出
+# Payload/*.app 的 ipa → 传到 artifacts。不需要证书、描述文件、开发团队、
+# App Store Connect 密钥，也不会上传 App Store / TestFlight，不写 Release。
+# 装法：AltStore / Sideloadly / Xcode 侧载。
+#
+# 仓库那边的前提：
+#   * Kaixinguo.xcodeproj 由 project.yml 经 XcodeGen 生成，改了 project.yml 或增删文件都要重跑。
+#   * KaixinguoKit 依赖 kadaliao/openhongguo（exact 0.4.1-kx.4，约 17 MB），首次解析要联网。
+#   * scheme 用 Kaixinguo（iOS 18+，iPhone / iPad）；tvOS 的 KaixinguoTV 不是 ipa，这里不打包。
+#
+# 需要一台装了 Xcode 27 的 macOS runner。默认沿用 reader 仓库的 `xcode-27` 标签；
+# 换机器时在仓库 Variables 里设 MACOS_RUNNER（填实际可用的镜像标签），Xcode 不在
+# /Applications/Xcode_27*.app 就再设 XCODE_APP，不用改这份文件。
+name: Build Unsigned IPA (Xcode 27)
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_number:
+        description: "CFBundleVersion 覆盖，留空用 project.yml 里的 CURRENT_PROJECT_VERSION"
+        required: false
+        default: ""
+  push:
+    branches:
+      - main
+    paths:
+      - "Kaixinguo/**"
+      - "Shared/**"
+      - "KaixinguoKit/**"
+      - "resources/**"
+      - "Kaixinguo.xcodeproj/**"
+      - "project.yml"
+      - ".github/workflows/build-ios-unsigned.yml"
+
+# 只读：这条 workflow 不写仓库、不发 Release。
+permissions:
+  contents: read
+
+concurrency:
+  group: unsigned-ipa-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  XCODEPROJ: Kaixinguo.xcodeproj
+  SCHEME: Kaixinguo
+  # 只在 workflow_dispatch 时有值，push 时为空，archive 步骤据此决定加不加 CURRENT_PROJECT_VERSION。
+  BUILD_NUMBER_OVERRIDE: ${{ inputs.build_number }}
+  XCODE_APP: ${{ vars.XCODE_APP }}
+
+jobs:
+  build-unsigned-ipa:
+    runs-on: ${{ vars.MACOS_RUNNER || 'xcode-27' }}
+    timeout-minutes: 45
+
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: 选择 Xcode 27
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "runner: $(uname -m) / macOS $(sw_vers -productVersion)"
+          df -h / | tail -1
+
+          want=27
+          current="$(xcodebuild -version 2>/dev/null | awk 'NR==1{print $2}' || true)"
+          echo "默认 Xcode: ${current:-未安装}"
+
+          if [[ -n "${XCODE_APP:-}" ]]; then
+            app="$XCODE_APP"
+          elif [[ "$current" == "$want".* ]]; then
+            app="$(xcode-select -p)"
+            app="${app%/Contents/Developer}"
+          else
+            # 装了多个就取最后一个，比如 Xcode_27.1.app。
+            app="$(ls -d "/Applications/Xcode_${want}"*.app 2>/dev/null | tail -n1 || true)"
+          fi
+
+          if [[ -z "${app:-}" || ! -d "$app/Contents/Developer" ]]; then
+            echo "::error::这台 runner 上没有 Xcode $want。装上它，或把 XCODE_APP 指到它的路径，或把 MACOS_RUNNER 换成带它的镜像。"
+            ls -d /Applications/Xcode*.app 2>/dev/null || true
+            exit 1
+          fi
+
+          echo "DEVELOPER_DIR=$app/Contents/Developer" >> "$GITHUB_ENV"
+          export DEVELOPER_DIR="$app/Contents/Developer"
+          xcodebuild -version
+          xcode-select -p
+
+          version="$(xcodebuild -version | awk 'NR==1{print $2}')"
+          if [[ "$version" != "$want".* ]]; then
+            echo "::error::要的是 Xcode $want，实际是 $version（$app）"
+            exit 1
+          fi
+
+      - name: 安装 XcodeGen
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1
+            brew install xcodegen
+          fi
+          xcodegen --version
+
+      - name: 缓存 Swift 包
+        uses: actions/cache@v4
+        with:
+          path: build/SourcePackages
+          key: spm-${{ runner.os }}-${{ hashFiles('KaixinguoKit/Package.resolved') }}
+          restore-keys: |
+            spm-${{ runner.os }}-
+
+      - name: 从 project.yml 生成工程
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcodegen generate --quiet
+          test -d "$XCODEPROJ"
+          xcodebuild -list -project "$XCODEPROJ"
+
+      - name: 提醒工程和 project.yml 不一致
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! git diff --quiet -- "$XCODEPROJ"; then
+            echo "::warning file=project.yml::$XCODEPROJ 和 project.yml 不同步，本地跑一遍 xcodegen 再提交"
+            git --no-pager diff --stat -- "$XCODEPROJ" || true
+          fi
+
+      - name: 解析 Swift 包（失败重试 3 次）
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p build/SourcePackages
+          for attempt in 1 2 3; do
+            echo "第 $attempt 次解析"
+            if xcodebuild -resolvePackageDependencies \
+                 -project "$XCODEPROJ" \
+                 -scheme "$SCHEME" \
+                 -clonedSourcePackagesDirPath build/SourcePackages \
+                 2>&1 | tee resolve-packages.log; then
+              exit 0
+            fi
+            sleep $((attempt * 15))
+          done
+          echo "::error::Swift 包解析 3 次都失败了，看 resolve-packages.log"
+          exit 1
+
+      - name: 归档 iOS（不签名）
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+
+          # bash 3.2 上空数组配 set -u 要这样展开。
+          extra=()
+          if [[ -n "${BUILD_NUMBER_OVERRIDE:-}" ]]; then
+            extra+=("CURRENT_PROJECT_VERSION=$BUILD_NUMBER_OVERRIDE")
+          fi
+
+          xcodebuild archive \
+            -project "$XCODEPROJ" \
+            -scheme "$SCHEME" \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -archivePath build/Kaixinguo.xcarchive \
+            -derivedDataPath build/DerivedData \
+            -clonedSourcePackagesDirPath build/SourcePackages \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM="" \
+            PROVISIONING_PROFILE_SPECIFIER="" \
+            ${extra[@]+"${extra[@]}"} \
+            2>&1 | tee dist/ios-archive.log
+
+      - name: 打成 unsigned IPA
+        id: ipa
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive=build/Kaixinguo.xcarchive
+          app="$archive/Products/Applications/Kaixinguo.app"
+          if [[ ! -d "$app" ]]; then
+            echo "::error::没找到 $app"
+            find build -maxdepth 6 -name '*.app' -print || true
+            exit 1
+          fi
+
+          version="$(/usr/libexec/PlistBuddy -c 'Print :ApplicationProperties:CFBundleShortVersionString' "$archive/Info.plist")"
+          number="$(/usr/libexec/PlistBuddy -c 'Print :ApplicationProperties:CFBundleVersion' "$archive/Info.plist")"
+          echo "版本 $version ($number)"
+
+          rm -rf dist/Payload
+          mkdir -p dist/Payload
+          /usr/bin/ditto "$app" "dist/Payload/Kaixinguo.app"
+
+          ipa="dist/Kaixinguo-${version}-${number}-unsigned.ipa"
+          ( cd dist && /usr/bin/zip -qry "$(basename "$ipa")" Payload )
+          test -s "$ipa"
+
+          # 确认它真的是未签名的：没有 _CodeSignature，主二进制也没有签名。
+          if [[ -d dist/Payload/Kaixinguo.app/_CodeSignature ]]; then
+            echo "::error::IPA 里有 _CodeSignature，这不是未签名包"
+            exit 1
+          fi
+          binary="dist/Payload/Kaixinguo.app/Kaixinguo"
+          test -x "$binary"
+          if codesign -d "$binary" >/dev/null 2>&1; then
+            echo "::error::主二进制带签名，这不是未签名包"
+            exit 1
+          fi
+
+          archs="$(lipo -archs "$binary")"
+          echo "架构: $archs"
+          case "$archs" in
+            *arm64*) ;;
+            *) echo "::error::IPA 里没有 arm64 切片"; exit 1 ;;
+          esac
+          echo "内嵌框架: $(ls dist/Payload/Kaixinguo.app/Frameworks 2>/dev/null | tr '\n' ' ' || echo 无)"
+          ls -lh "$ipa"
+
+          {
+            echo "ipa=$ipa"
+            echo "version=$version"
+            echo "build=$number"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: 写运行摘要
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo "## 未签名 IPA"
+            echo
+            echo "| 项目 | 值 |"
+            echo "| --- | --- |"
+            echo "| 仓库 | \`${{ github.repository }}\` |"
+            echo "| 提交 | \`${{ github.sha }}\` |"
+            echo "| Xcode | $(xcodebuild -version 2>/dev/null | head -1 || echo 未知) |"
+            echo "| scheme | ${SCHEME} (Release, generic/platform=iOS) |"
+            echo "| 版本 | ${{ steps.ipa.outputs.version || '未知' }} (${{ steps.ipa.outputs.build || '-' }}) |"
+            echo "| 签名 | 未签名（CODE_SIGNING_ALLOWED=NO），用 AltStore / Sideloadly / Xcode 侧载 |"
+            echo
+            if ls dist/Kaixinguo-*-unsigned.ipa >/dev/null 2>&1; then
+              echo "### 产物"
+              echo
+              echo '```'
+              ls -lh dist/*.ipa
+              echo '```'
+            else
+              echo "### 没打出 IPA"
+              echo
+              echo "看下面的报错和 artifacts 里的日志。"
+              if [[ -f dist/ios-archive.log ]]; then
+                echo
+                echo '```'
+                grep -E 'error:|fatal error:|BUILD FAILED|SwiftCompile failed' dist/ios-archive.log | tail -60 || true
+                echo '```'
+              fi
+              if [[ -f resolve-packages.log ]]; then
+                echo
+                echo "包解析日志（尾部）："
+                echo '```'
+                tail -30 resolve-packages.log || true
+                echo '```'
+              fi
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 上传 IPA 和日志
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kaixinguo-unsigned-ipa-${{ github.run_number }}
+          path: |
+            dist/*.ipa
+            dist/ios-archive.log
+            resolve-packages.log
+          if-no-files-found: warn
+          retention-days: 14
